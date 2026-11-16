@@ -13,6 +13,8 @@ import ModelCardList from "./ui/ModelCardList";
 import SearchableModelList, { MODEL_SEARCH_THRESHOLD } from "./ui/SearchableModelList";
 import { buildApiUrl, getModelListBaseCandidates, normalizeBaseUrl } from "../config/constants";
 import { isSecureHttpEndpoint } from "../utils/urlUtils";
+import { Toggle } from "./ui/toggle";
+import { useSettingsStore } from "../stores/settingsStore";
 import { GetApiKeyLink } from "./ui/GetApiKeyLink";
 import { ConnectionCheckAnnouncer } from "./ui/ConnectionCheckAnnouncer";
 import { ProviderCheckField } from "./ui/ProviderCheckField";
@@ -72,6 +74,11 @@ export default function OpenAICompatiblePanel({
   modelNeeds,
 }: OpenAICompatiblePanelProps) {
   const { t } = useTranslation();
+  // This panel only serves reasoning/cleanup endpoints, so the opt-in never reaches transcription.
+  // A locked address (OpenRouter) is always https and has nothing to opt into.
+  const storedAllowInsecureHttp = useSettingsStore((s) => s.allowInsecureCustomReasoningHttp);
+  const setAllowInsecureHttp = useSettingsStore((s) => s.setAllowInsecureCustomReasoningHttp);
+  const allowInsecureHttp = !lockedBaseUrl && provider === "custom" && storedAllowInsecureHttp;
   const [draft, setDraft] = useState<string | null>(null);
   const draftBase = draft ?? baseUrl;
   const [catalog, setCatalog] = useState<{
@@ -110,10 +117,10 @@ export default function OpenAICompatiblePanel({
   const normalizedBase = normalizeBaseUrl(baseUrl);
   const committedKey = savedApiKey.trim();
   // Memory-only ownership; bound to the committed key so live/refused drafts never blank models.
-  const owner = JSON.stringify([normalizedBase, committedKey, lockedBaseUrl]);
+  const owner = JSON.stringify([normalizedBase, committedKey, lockedBaseUrl, allowInsecureHttp]);
   // A key saved for the same address keeps its list on screen (and the search typed into it)
   // until the reload answers.
-  const endpoint = JSON.stringify([normalizedBase, lockedBaseUrl]);
+  const endpoint = JSON.stringify([normalizedBase, lockedBaseUrl, allowInsecureHttp]);
   const modelOptions = catalog.endpoint === endpoint ? catalog.options : EMPTY_MODEL_OPTIONS;
   const modelsLoading = catalog.owner === owner && catalog.loading;
   const modelsError =
@@ -137,7 +144,14 @@ export default function OpenAICompatiblePanel({
   const check = useConnectionAutoCheck({
     // The model is this panel's own (or "" under a tab that is only browsed), so a saved model
     // the server no longer lists fails as modelNotFound.
-    config: { scope: "reasoning", provider, baseUrl: normalizedBase, apiKey, model },
+    config: {
+      scope: "reasoning",
+      provider,
+      baseUrl: normalizedBase,
+      apiKey,
+      model,
+      ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
+    },
     // A hidden panel is not ready to ask; a shown one asks again, and the main process answers
     // a check it remembers at once.
     ready: checkReady && visible,
@@ -162,7 +176,11 @@ export default function OpenAICompatiblePanel({
   // The status describes the applied address, so it waits while another one is typed.
   const endpointCheck = isDraftDirty ? { ...check, phase: "idle" as const, failure: null } : check;
   const failureReason =
-    !apiKey.trim() && refused ? t("reasoning.custom.endpointUnauthorized") : undefined;
+    !apiKey.trim() && refused
+      ? t("reasoning.custom.endpointUnauthorized")
+      : check.failure?.errorCode === "httpsRequired"
+        ? t("reasoning.custom.httpsRequired")
+        : undefined;
   // While the check covers the address, its reason under the field replaces the list's line.
   const listErrorShown =
     Boolean(modelsError) && (lockedBaseUrl || !checkReady || check.phase === "connected");
@@ -172,8 +190,13 @@ export default function OpenAICompatiblePanel({
     async (baseOverride = normalizedBase) => {
       if (!liveRef.current) return;
       const normalized = normalizeBaseUrl(baseOverride);
-      const requestOwner = JSON.stringify([normalized, committedKey, lockedBaseUrl]);
-      const requestEndpoint = JSON.stringify([normalized, lockedBaseUrl]);
+      const requestOwner = JSON.stringify([
+        normalized,
+        committedKey,
+        lockedBaseUrl,
+        allowInsecureHttp,
+      ]);
+      const requestEndpoint = JSON.stringify([normalized, lockedBaseUrl, allowInsecureHttp]);
       activeRequestRef.current?.controller.abort();
       completedOwnerRef.current = null;
       const request = ++requestRef.current;
@@ -190,7 +213,7 @@ export default function OpenAICompatiblePanel({
       if (!normalized) return;
       const invalidKey = !normalized.includes("://")
         ? "reasoning.custom.endpointWithProtocol"
-        : !isSecureHttpEndpoint(normalized)
+        : !isSecureHttpEndpoint(normalized, { allowInsecureHttp })
           ? "reasoning.custom.httpsRequired"
           : null;
       if (invalidKey) {
@@ -285,11 +308,16 @@ export default function OpenAICompatiblePanel({
         if (mapped.length === 0 && primaryError) throw primaryError;
 
         if (!isCurrent()) return;
-        const resolvedOwner = JSON.stringify([resolvedBase, committedKey, lockedBaseUrl]);
+        const resolvedOwner = JSON.stringify([
+          resolvedBase,
+          committedKey,
+          lockedBaseUrl,
+          allowInsecureHttp,
+        ]);
         completedOwnerRef.current = resolvedOwner;
         setCatalog({
           owner: resolvedOwner,
-          endpoint: JSON.stringify([resolvedBase, lockedBaseUrl]),
+          endpoint: JSON.stringify([resolvedBase, lockedBaseUrl, allowInsecureHttp]),
           options: mapped,
           loading: false,
           error: null,
@@ -316,7 +344,15 @@ export default function OpenAICompatiblePanel({
         });
       }
     },
-    [normalizedBase, committedKey, lockedBaseUrl, provider, modelNeeds, testedModels]
+    [
+      normalizedBase,
+      committedKey,
+      lockedBaseUrl,
+      provider,
+      modelNeeds,
+      testedModels,
+      allowInsecureHttp,
+    ]
   );
 
   // Automatic discovery synchronizes the committed configuration with a
@@ -423,6 +459,23 @@ export default function OpenAICompatiblePanel({
               </code>{" "}
               (Together).
             </p>
+          )}
+          {provider === "custom" && (
+            <div className="flex items-start justify-between gap-3 pt-2">
+              <div className="flex-1 min-w-0">
+                <h4 className="text-sm font-medium text-foreground">
+                  {t("reasoning.custom.allowInsecureHttp.label")}
+                </h4>
+                <p className="text-xs text-muted-foreground">
+                  {t("reasoning.custom.allowInsecureHttp.help")}
+                </p>
+              </div>
+              <Toggle
+                checked={storedAllowInsecureHttp}
+                onChange={setAllowInsecureHttp}
+                ariaLabel={t("reasoning.custom.allowInsecureHttp.label")}
+              />
+            </div>
           )}
         </div>
       )}
